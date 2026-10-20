@@ -133,10 +133,11 @@ fn caretOffset(snap: *const Snapshot, screen: *const terminal.Screen) offsets.Co
     const widths = snap.widths.items;
     const cp_count = widths.len;
 
-    const pt = screen.pages.pointFromPin(
-        .viewport,
-        screen.cursor.page_pin.*,
-    ) orelse return cp_count;
+    const pin = if (screen.caret_mode)
+        (screen.caret_pin orelse return cp_count).*
+    else
+        screen.cursor.page_pin.*;
+    const pt = screen.pages.pointFromPin(.viewport, pin) orelse return cp_count;
     const cursor = pt.coord();
     if (cursor.y >= screen.pages.rows) return cp_count;
 
@@ -380,4 +381,32 @@ test "a11y text: rebuilding into a used snapshot replaces it" {
     try testBuild(&t, &snap);
 
     try testing.expectEqualStrings("2nd\n", snap.text.items);
+}
+
+test "a11y text: caret mode reports the caret, not the terminal cursor" {
+    const alloc = testing.allocator;
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 10, .rows = 2 });
+    defer t.deinit(alloc);
+
+    try t.printString("first");
+    t.carriageReturn();
+    try t.linefeed();
+    try t.printString("second");
+
+    const screen = t.screens.active;
+    try screen.enterCaretMode();
+    screen.moveCaret(.up, null);
+
+    var buffer: Snapshot = .{};
+    defer buffer.deinit(alloc);
+
+    try build(alloc, &buffer, screen);
+
+    // The terminal cursor is still after "second", but the caret moved up
+    // a row. Moving the caret emits no selection change, so the reported
+    // caret offset is the only thing that tells a client it moved.
+    try testing.expectEqualStrings("first\nsecond", buffer.text.items);
+    const caret_pt = screen.pages.pointFromPin(.viewport, screen.caret_pin.?.*).?;
+    try testing.expectEqual(0, caret_pt.viewport.y);
+    try testing.expectEqual(caret_pt.viewport.x, buffer.caret);
 }
