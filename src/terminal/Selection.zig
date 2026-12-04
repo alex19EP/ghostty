@@ -515,9 +515,9 @@ pub fn adjust(
 
         .end_of_line => end_pin.x = end_pin.node.cols() - 1,
 
-        .word_left => adjustWord(end_pin, .left_up, boundary orelse return),
+        .word_left => adjustWord(end_pin, .left_up, boundary orelse return, .selection),
 
-        .word_right => adjustWord(end_pin, .right_down, boundary orelse return),
+        .word_right => adjustWord(end_pin, .right_down, boundary orelse return, .selection),
     }
 }
 
@@ -529,10 +529,15 @@ pub fn adjust(
 /// separators lying between us and the next word, then cross that word's
 /// body, so we finish on its far edge -- its last cell going right, its
 /// first cell going left.
+///
+/// A selection stays on its line. A caret crosses line breaks to reach the
+/// next word, and since it sits before its cell, going right that cell is
+/// still ahead of it and it finishes just after the word.
 pub fn adjustWord(
     end_pin: *Pin,
     comptime direction: PageList.Direction,
     boundary: []const u21,
+    mode: enum { selection, caret },
 ) void {
     var it = end_pin.cellIterator(direction, null);
     var prev = it.next() orelse return; // the cell we're already on
@@ -540,16 +545,25 @@ pub fn adjustWord(
     var landed: ?Pin = null;
     var phase: enum { separators, body } = .separators;
 
+    if (direction == .right_down and mode == .caret and
+        !isWordSeparator(prev.rowAndCell().cell, boundary))
+    {
+        landed = prev;
+        phase = .body;
+    }
+
     while (it.next()) |next| {
         // Words do not run across a hard line break. A row's `wrap` flag
         // marks it as continuing onto the row below, so a soft-wrapped
         // line is crossed and a hard-terminated one stops us. Going right
         // the row we are leaving decides, going left it is the row we are
         // entering -- either way, the upper of the two. Away from a row
-        // boundary the column never matches and this is inert.
+        // boundary the column never matches and this is inert. Between
+        // words, a caret crosses it.
         const upper = if (comptime direction == .right_down) prev else next;
         if (upper.x == upper.node.cols() - 1 and
-            !upper.rowAndCell().row.wrap) break;
+            !upper.rowAndCell().row.wrap and
+            (mode == .selection or phase == .body)) break;
         prev = next;
 
         const rac = next.rowAndCell();
@@ -564,14 +578,7 @@ pub fn adjustWord(
             .narrow, .wide => {},
         }
 
-        // Blank cells end the line as far as words are concerned.
-        if (!rac.cell.hasText()) break;
-
-        const is_boundary = std.mem.indexOfScalar(
-            u21,
-            boundary,
-            rac.cell.content.codepoint.data,
-        ) != null;
+        const is_boundary = isWordSeparator(rac.cell, boundary);
 
         switch (phase) {
             .separators => if (!is_boundary) {
@@ -585,7 +592,18 @@ pub fn adjustWord(
         }
     }
 
-    if (landed) |pin| end_pin.* = pin;
+    const pin = landed orelse return;
+    end_pin.* = pin;
+    if (direction == .right_down and mode == .caret) {
+        const width: usize = if (pin.rowAndCell().cell.wide == .wide) 2 else 1;
+        end_pin.* = pin.rightWrap(width) orelse pin;
+    }
+}
+
+/// Blank cells separate words too: tabs leave them in the middle of a row.
+fn isWordSeparator(cell: *const page.Cell, boundary: []const u21) bool {
+    return !cell.hasText() or
+        std.mem.indexOfScalar(u21, boundary, cell.codepoint()) != null;
 }
 
 test "Selection: a cursor-anchored selection grows in both directions" {

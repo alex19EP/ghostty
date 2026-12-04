@@ -390,6 +390,22 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
         self.emitTextDiff(surface, self.scratch.text.items, self.cache.text.items);
         if (self.cache.caret != self.scratch.caret) {
             gtk.AccessibleText.updateCaretPosition(accessible);
+
+            // Orca speaks the text a word move crosses, so indentation is
+            // silent. Announce the character the caret landed on instead,
+            // except after a single step: that can be a plain right arrow,
+            // for which Orca already speaks it.
+            const text = self.cache.text.items;
+            const from = utf8CpToByte(text, self.scratch.caret);
+            const to = utf8CpToByte(text, self.cache.caret);
+            if (caret_mode and selection == null and to > from + 1 and
+                std.mem.allEqual(u8, text[from..to], ' '))
+            {
+                var char: [4:0]u8 = @splat(0);
+                const bytes = a11y.offsets.contentsAt(text, self.cache.caret, .character).bytes;
+                @memcpy(char[0..bytes.len], bytes);
+                surface.as(gtk.Accessible).announce(&char, .medium);
+            }
         }
         if (!std.meta.eql(old_selection, self.selectionRange(selection))) {
             gtk.AccessibleText.updateSelectionBound(accessible);
