@@ -417,6 +417,7 @@ def test_word_movement_crosses_the_end_of_a_line(session):
     """
     session.send_key("ctrl+Home")
     session.send_key("End")
+    session.send_key("ctrl+Right")  # End is on the last letter, not past it
     time.sleep(0.4)
     before = line_at(session, caret(session))
 
