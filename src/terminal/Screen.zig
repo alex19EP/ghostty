@@ -3217,6 +3217,52 @@ pub fn moveCaret(
     }
 }
 
+/// Move the caret and return the selection between it and where the
+/// selection began, as shift + arrow makes in a text field. The caret sits
+/// before its cell, so that cell is selected only when it was crossed. A
+/// sticky selection includes it and just follows the caret.
+///
+/// The caller must pass the result to `select`.
+pub fn moveCaretSelect(
+    self: *Screen,
+    adjustment: Selection.Adjustment,
+    boundary: ?[]const u21,
+) ?Selection {
+    const caret = self.caret_pin orelse return self.selection;
+    if (self.selection != null and self.caret_selection_sticky) {
+        self.moveCaret(adjustment, boundary);
+        return self.selection;
+    }
+
+    // A selection made backwards ends on the caret and starts on the cell
+    // before its anchor.
+    const anchor: Pin = if (self.selection) |sel| anchor: {
+        const start = sel.start();
+        if (!sel.end().eql(caret.*)) break :anchor start;
+        break :anchor start.rightWrap(1) orelse start;
+    } else caret.*;
+
+    // Move as if nothing were selected, or the selection would follow.
+    const prev = self.selection;
+    self.selection = null;
+    self.moveCaret(adjustment, boundary);
+    self.selection = prev;
+    self.caret_selection_sticky = false;
+
+    // These stop on the last character, which has to be crossed too.
+    if ((adjustment == .end or adjustment == .end_of_line) and
+        caret.rowAndCell().cell.hasText())
+    {
+        caret.* = caret.rightWrap(1) orelse caret.*;
+    }
+
+    if (caret.eql(anchor)) return null;
+    return if (anchor.before(caret.*))
+        .init(anchor, caret.leftWrap(1).?, false)
+    else
+        .init(anchor.leftWrap(1).?, caret.*, false);
+}
+
 pub const SelectionString = struct {
     /// The selection to convert to a string.
     sel: Selection,
@@ -13407,4 +13453,56 @@ test "Screen: caret word movement lands after every word" {
     pin.* = s.pages.pin(.{ .screen = .{ .y = 2 } }).?;
     s.moveCaret(.word_right, boundary);
     try testing.expectEqual(2, pin.x);
+}
+
+test "Screen: selecting with the caret stops before it" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var s = try init(testing.io, alloc, .{ .cols = 12, .rows = 5, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+    try s.testWriteString("alpha bravo\ncharlie\n\nfull of text");
+    try s.enterCaretMode();
+    defer s.exitCaretMode();
+
+    const Step = struct { Selection.Adjustment, ?[]const u8 };
+    const cases = [_]struct { x: u16, y: u16, steps: []const Step }{
+        .{ .x = 0, .y = 0, .steps = &.{
+            .{ .right, "a" },
+            .{ .right, "al" },
+            .{ .left, "a" },
+            .{ .left, null },
+            .{ .word_right, "alpha" },
+            .{ .end_of_line, "alpha bravo" },
+            .{ .end_of_line, "alpha bravo" },
+            .{ .beginning_of_line, null },
+            .{ .down, "alpha bravo" },
+            .{ .down, "alpha bravo\ncharlie" },
+            .{ .up, "alpha bravo" },
+        } },
+        // Through the anchor, from one side to the other.
+        .{ .x = 2, .y = 1, .steps = &.{
+            .{ .left, "h" },
+            .{ .left, "ch" },
+            .{ .right, "h" },
+            .{ .right, null },
+            .{ .right, "a" },
+            .{ .up, "ha bravo\nch" },
+        } },
+        // A row with no room after its text.
+        .{ .x = 8, .y = 3, .steps = &.{.{ .end_of_line, "text" }} },
+    };
+    for (cases) |case| {
+        s.clearSelection();
+        s.caret_pin.?.* = s.pages.pin(.{ .screen = .{ .x = case.x, .y = case.y } }).?;
+        for (case.steps) |step| {
+            try s.select(s.moveCaretSelect(step[0], &.{' '}));
+            const expected = step[1] orelse {
+                try testing.expect(s.selection == null);
+                continue;
+            };
+            const actual = try s.selectionString(alloc, .{ .sel = s.selection.? });
+            defer alloc.free(actual);
+            try testing.expectEqualStrings(expected, actual);
+        }
+    }
 }
