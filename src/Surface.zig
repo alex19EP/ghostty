@@ -4569,17 +4569,16 @@ fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
 
 /// Move the caret and keep it on screen.
 ///
-/// Shared by `move_caret` and `move_caret_select`; the difference between
-/// those two is entirely in what they do to the selection *before* calling
-/// this, so the movement itself lives in one place.
+/// Shared by `move_caret` and `move_caret_select`, which sets `select`.
 ///
 /// Requires the renderer state mutex is held.
 fn caretMove(
     self: *Surface,
     screen: *terminal.Screen,
     direction: input.Binding.Action.MoveCaret,
+    select: bool,
 ) !void {
-    screen.moveCaret(switch (direction) {
+    const adjustment: terminal.Selection.Adjustment = switch (direction) {
         .left => .left,
         .right => .right,
         .up => .up,
@@ -4592,7 +4591,12 @@ fn caretMove(
         .end_of_line => .end_of_line,
         .word_left => .word_left,
         .word_right => .word_right,
-    }, self.config.selection_word_chars);
+    };
+    const boundary = self.config.selection_word_chars;
+    if (select)
+        try self.setSelection(screen.moveCaretSelect(adjustment, boundary))
+    else
+        screen.moveCaret(adjustment, boundary);
 
     // Scroll the viewport to keep the caret in view.
     if (screen.caret_pin) |cp| caret_scroll: {
@@ -6028,24 +6032,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             const screen: *terminal.Screen = self.io.terminal.screens.active;
             if (!screen.caret_mode) return false;
 
-            // Anchor first if nothing is selected yet. `moveCaret` extends
-            // whatever selection is active, so with an anchor in place the
-            // move below both starts and grows it in a single press.
-            if (screen.selection == null) {
-                const pin = (screen.caret_pin orelse screen.cursor.page_pin).*;
-                try self.setSelection(terminal.Selection.init(pin, pin, false));
-
-                // Started with shift held, so it is not sticky: letting go of
-                // shift and moving must collapse it, as it does in any text
-                // widget. A selection that already existed keeps whatever
-                // mode it was started in.
-                screen.caret_selection_sticky = false;
-            }
-
-            // Deliberately not delegating to `.move_caret`: that action
-            // collapses a non-sticky selection, which would throw away the
-            // anchor this one just placed.
-            try self.caretMove(screen, direction);
+            try self.caretMove(screen, direction, true);
         },
 
         .move_caret => |direction| {
@@ -6064,7 +6051,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 try self.setSelection(null);
             }
 
-            try self.caretMove(screen, direction);
+            try self.caretMove(screen, direction, false);
         },
 
         .toggle_caret_selection => {

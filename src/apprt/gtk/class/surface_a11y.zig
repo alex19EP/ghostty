@@ -398,7 +398,9 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
             const text = self.cache.text.items;
             const from = utf8CpToByte(text, self.scratch.caret);
             const to = utf8CpToByte(text, self.cache.caret);
-            if (caret_mode and to > from + 1 and std.mem.allEqual(u8, text[from..to], ' ')) {
+            if (caret_mode and selection == null and to > from + 1 and
+                std.mem.allEqual(u8, text[from..to], ' '))
+            {
                 var char: [4:0]u8 = @splat(0);
                 const bytes = a11y.offsets.contentsAt(text, self.cache.caret, .character).bytes;
                 @memcpy(char[0..bytes.len], bytes);
