@@ -335,7 +335,7 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
     var sink: Sink = .{ .a11y = self, .alloc = alloc };
     defer sink.deinit();
 
-    const selection, const caret_mode = snapshot: {
+    const selection, const caret_mode, const skipped_indent = snapshot: {
         core_surface.renderer_state.mutex.lockUncancelable(global.io());
         defer core_surface.renderer_state.mutex.unlock(global.io());
         const screen = core_surface.renderer_state.terminal.screens.active;
@@ -348,6 +348,12 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
         self.cache_stale = false;
 
         const selection = selectionRaw(screen);
+
+        // Consumed here so that it is announced once, for the word move
+        // that set it.
+        const skipped_indent = screen.caret_skipped_indent;
+        screen.caret_skipped_indent = false;
+
         if (self.cached and self.cache.eql(&self.scratch) and
             std.meta.eql(self.selection, selection) and self.caret_mode == screen.caret_mode)
         {
@@ -356,7 +362,7 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
 
         self.style_runs.clearRetainingCapacity();
         a11y.text.collectRanges(&self.scratch, &sink, track_links);
-        break :snapshot .{ selection, screen.caret_mode };
+        break :snapshot .{ selection, screen.caret_mode, skipped_indent };
     };
 
     self.emitting = true;
@@ -392,15 +398,11 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
             gtk.AccessibleText.updateCaretPosition(accessible);
 
             // Orca speaks the text a word move crosses, so indentation is
-            // silent. Announce the character the caret landed on instead,
-            // except after a single step: that can be a plain right arrow,
-            // for which Orca already speaks it.
+            // silent. Announce the character the caret landed on instead.
+            // Other moves that cross only spaces, such as end, need nothing
+            // more than their caret event.
             const text = self.cache.text.items;
-            const from = utf8CpToByte(text, self.scratch.caret);
-            const to = utf8CpToByte(text, self.cache.caret);
-            if (caret_mode and selection == null and to > from + 1 and
-                std.mem.allEqual(u8, text[from..to], ' '))
-            {
+            if (caret_mode and skipped_indent and selection == null) {
                 var char: [4:0]u8 = @splat(0);
                 const bytes = a11y.offsets.contentsAt(text, self.cache.caret, .character).bytes;
                 @memcpy(char[0..bytes.len], bytes);
