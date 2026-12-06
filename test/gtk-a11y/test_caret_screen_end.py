@@ -109,6 +109,14 @@ def test_word_move_after_shift_end_keeps_the_selection(word):
     assert caret(word) == start + len(WORD)
 
 
+def test_plain_word_move_reaches_end_of_screen(word):
+    start = start_on(word, WORD)
+    for _ in range(2):
+        word.send_key("ctrl+Right")
+        time.sleep(0.3)
+        assert caret(word) == start + len(WORD)
+
+
 def test_shift_end_goes_past_a_grapheme_in_the_last_cell(grapheme):
     start = start_on(grapheme, GRAPHEME)
 
