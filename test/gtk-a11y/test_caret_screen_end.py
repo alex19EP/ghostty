@@ -120,3 +120,72 @@ def test_shift_end_goes_past_a_grapheme_in_the_last_cell(grapheme):
         f"{GRAPHEME!r}, inside its last cell"
     )
     assert selected(grapheme) == GRAPHEME
+
+
+# A row filled to its last column, with a row after it.
+FULL_SEED = f"""#!/bin/sh
+printf '%s\\n' '{harness.READY_MARKER}'
+sleep 0.5
+set -- $(stty size)
+line=''
+i=5
+while [ $i -lt $2 ]; do line="${{line}}x"; i=$((i + 1)); done
+printf '%s word\\nnext\\n' "$line"
+exec cat
+"""
+
+
+@pytest.fixture(scope="module")
+def full(launch):
+    return launch(FULL_SEED, instance=f"{harness.INSTANCE_NAME}-full")
+
+
+def start_on_full_row(session) -> tuple[int, int]:
+    """Enter caret mode at the start of the full row. Returns where the
+    row starts and where its line break is."""
+    text = session.wait_for_text(lambda t: " word\nnext" in t, "the full row")
+    end = text.index(" word\n") + len(" word")
+    start = text.rindex("\n", 0, end) + 1
+    session.send_key("F7")
+    time.sleep(0.3)
+    session.send_key("Up")
+    session.send_key("Up")
+    session.send_key("Home")
+    time.sleep(0.3)
+    assert caret(session) == start, "the caret did not reach the full row"
+    return start, end
+
+
+def test_shift_end_on_a_full_row_stops_before_its_line_break(full):
+    start, end = start_on_full_row(full)
+
+    full.send_key("shift+End")
+    time.sleep(0.3)
+
+    assert caret(full) == end, (
+        f"shift+End left the caret at {caret(full) - end:+d} from the end of "
+        "the row, not on it"
+    )
+    assert selected(full) == full.text()[start:end]
+
+    full.send_key("shift+Down")
+    time.sleep(0.3)
+    assert selected(full).startswith(full.text()[start:end] + "\n"), (
+        "shift+Down from the end of the row left its line break out"
+    )
+    full.send_key("Escape")
+    time.sleep(0.3)
+
+
+def test_word_move_to_the_end_of_a_full_row_stops_before_its_line_break(full):
+    start, end = start_on_full_row(full)
+    full.send_key("ctrl+Right")
+    time.sleep(0.3)
+
+    full.send_key("ctrl+shift+Right")
+    time.sleep(0.3)
+
+    assert caret(full) == end
+    assert selected(full) == " word"
+    full.send_key("Escape")
+    time.sleep(0.3)
