@@ -3102,9 +3102,13 @@ fn rowTextEnd(pin: Pin) size.CellCountInt {
 /// matter how many times an arrow key is pressed, which reads as the caret
 /// having vanished or stuck. Clamping is also what a text widget does —
 /// End is the end of the content, not the far edge of the window.
+///
+/// The second cell of a wide character is not a position of its own
+/// either: it maps to the same character as the first.
 fn clampCaretToText(pin: *Pin) void {
     const end = rowTextEnd(pin.*);
     if (pin.x > end) pin.x = end;
+    if (pin.x > 0 and pin.rowAndCell().cell.wide == .spacer_tail) pin.x -= 1;
 }
 
 /// Whether two pins address the same cell.
@@ -3135,6 +3139,8 @@ pub fn moveCaret(
     };
     if (after and (adjustment == .left or forward)) {
         self.caret_after = forward;
+        // Before all of a wide character, not on its second cell.
+        if (adjustment == .left) clampCaretToText(pin);
         self.dirty.caret = true;
         if (self.selection) |*sel| {
             sel.endPtr().* = pin.*;
@@ -3176,9 +3182,13 @@ pub fn moveCaret(
                     pin.x = 0;
                 }
             } else {
+                // Past all of a wide character.
                 var it = pin.cellIterator(.right_down, null);
                 _ = it.next();
-                if (it.next()) |next| pin.* = next;
+                while (it.next()) |next| {
+                    pin.* = next;
+                    if (next.rowAndCell().cell.wide != .spacer_tail) break;
+                }
             }
         },
 
@@ -3301,9 +3311,10 @@ pub fn moveCaretSelect(
     self.selection = prev;
     self.caret_selection_sticky = false;
 
-    // These stop on the last character, which has to be crossed too.
+    // These stop on the last character, which has to be crossed too,
+    // unless the caret is already past it.
     if ((adjustment == .end or adjustment == .end_of_line) and
-        caret.rowAndCell().cell.hasText())
+        !self.caret_after and caret.rowAndCell().cell.hasText())
     {
         var next = caret.*;
         while (true) {
@@ -13733,6 +13744,82 @@ test "Screen: selecting a wide word that ends in the last cell keeps it whole" {
     // On the last cell, as shift+end leaves it.
     try testing.expectEqual(3, s.caret_pin.?.x);
     try testing.expect(s.caret_after);
+}
+
+test "Screen: the caret crosses a wide character in one move" {
+    const testing = std.testing;
+    var s = try init(testing.io, testing.allocator, .{ .cols = 6, .rows = 2, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+    try s.testWriteString("\u{65E5}\u{672C} a\nbcdefg");
+    try s.enterCaretMode();
+    defer s.exitCaretMode();
+
+    // Its second cell is never a position of its own.
+    const Step = struct { Selection.Adjustment, u16 };
+    const steps = [_]Step{
+        .{ .right, 2 },
+        .{ .right, 4 },
+        .{ .left, 2 },
+        .{ .left, 0 },
+        .{ .down, 0 },
+        .{ .right, 1 },
+        // Onto the second cell of the wide character above.
+        .{ .up, 0 },
+        .{ .down, 0 },
+        .{ .right, 1 },
+        .{ .right, 2 },
+        .{ .right, 3 },
+        .{ .up, 2 },
+    };
+    s.caret_pin.?.* = s.pages.pin(.{ .screen = .{ .x = 0, .y = 0 } }).?;
+    for (steps) |step| {
+        s.moveCaret(step[0], null);
+        try testing.expectEqual(step[1], s.caret_pin.?.x);
+    }
+}
+
+test "Screen: selecting to the end from past the end stays there" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var s = try init(testing.io, alloc, .{ .cols = 6, .rows = 2, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+    try s.testWriteString("one\nab");
+    try s.enterCaretMode();
+    defer s.exitCaretMode();
+
+    // Right at the end of the last text puts the caret past it, and
+    // shift+end from there has nowhere to go.
+    s.caret_pin.?.* = s.pages.pin(.{ .screen = .{ .x = 0, .y = 1 } }).?;
+    try s.select(s.moveCaretSelect(.right, null));
+    try s.select(s.moveCaretSelect(.right, null));
+    try testing.expect(s.caret_after);
+    for ([_]Selection.Adjustment{ .end_of_line, .end }) |adj| {
+        try s.select(s.moveCaretSelect(adj, null));
+        try testing.expectEqual(1, s.caret_pin.?.x);
+        try testing.expect(s.caret_after);
+        const actual = try s.selectionString(alloc, .{ .sel = s.selection.? });
+        defer alloc.free(actual);
+        try testing.expectEqualStrings("ab", actual);
+    }
+}
+
+test "Screen: selecting back from past a wide last character leaves it out" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var s = try init(testing.io, alloc, .{ .cols = 4, .rows = 2, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+    try s.testWriteString("one\nxy\u{65E5}");
+    try s.enterCaretMode();
+    defer s.exitCaretMode();
+
+    s.caret_pin.?.* = s.pages.pin(.{ .screen = .{ .x = 0, .y = 1 } }).?;
+    try s.select(s.moveCaretSelect(.end_of_line, null));
+    try testing.expect(s.caret_after);
+    try s.select(s.moveCaretSelect(.left, null));
+    try testing.expectEqual(2, s.caret_pin.?.x);
+    const actual = try s.selectionString(alloc, .{ .sel = s.selection.? });
+    defer alloc.free(actual);
+    try testing.expectEqualStrings("xy", actual);
 }
 
 test "Screen: selecting to the end crosses all of a wide character" {
