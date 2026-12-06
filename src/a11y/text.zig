@@ -158,8 +158,10 @@ fn caretOffset(snap: *const Snapshot, screen: *const terminal.Screen) offsets.Co
     while (byte < text.len and text[byte] != '\n') : (cp += 1) {
         const w = widths[cp];
         if (w > 0 and cursor.x < col + w) {
-            // Past the last cell of the screen, after its character.
-            return if (screen.caret_mode and screen.caret_after) cp + 1 else cp;
+            if (!(screen.caret_mode and screen.caret_after)) return cp;
+            // Past the last cell of the screen, after its character and
+            // any combining marks on it.
+            return offsets.rowColToCpEnd(text, snap.cellWidths(), cursor.y, cursor.x) orelse cp_count;
         }
         col += w;
         byte += std.unicode.utf8ByteSequenceLength(text[byte]) catch 1;
@@ -744,6 +746,31 @@ test "a11y text: a caret past the last cell is after its character" {
     try build(alloc, &buffer, screen);
 
     try testing.expectEqualStrings("one\nab日", buffer.text.items);
+    try testing.expectEqual(buffer.widths.items.len, buffer.caret);
+}
+
+test "a11y text: a caret past the last cell is after all of its grapheme" {
+    const alloc = testing.allocator;
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 4, .rows = 2 });
+    defer t.deinit(alloc);
+
+    try t.printString("one");
+    t.carriageReturn();
+    try t.linefeed();
+    // The accent joins the "e" in the last cell of the screen.
+    try t.printString("cafe\u{0301}");
+
+    const screen = t.screens.active;
+    try screen.enterCaretMode();
+    screen.moveCaret(.beginning_of_line, null);
+    try screen.select(screen.moveCaretSelect(.end_of_line, null));
+    try testing.expect(screen.caret_after);
+
+    var buffer: Snapshot = .{};
+    defer buffer.deinit(alloc);
+    try build(alloc, &buffer, screen);
+
+    try testing.expectEqualStrings("one\ncafe\u{0301}", buffer.text.items);
     try testing.expectEqual(buffer.widths.items.len, buffer.caret);
 }
 

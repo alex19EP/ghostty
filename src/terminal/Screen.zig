@@ -88,9 +88,10 @@ caret_selection_sticky: bool = false,
 /// Whether the caret sits after its cell rather than before it.
 ///
 /// The caret normally sits before the cell `caret_pin` points at. Shift+end
-/// has to put it past the last character so that the character is selected,
-/// and on the last cell of the screen there is no cell to move onto. Only
-/// `moveCaretSelect` sets this, and any other caret movement clears it.
+/// and ctrl+shift+right have to put it past the last character so that the
+/// character is selected, and on the last cell of the screen there is no
+/// cell to move onto. Only `moveCaretSelect` sets this. A forward move keeps
+/// it, since there is nowhere further to go, and any other move clears it.
 caret_after: bool = false,
 
 /// Set by a word move that skipped a line's indentation, until the next
@@ -3125,11 +3126,15 @@ pub fn moveCaret(
     self.caret_skipped_indent = false;
 
     // From after the last cell of the screen, left only puts the caret
-    // back before that cell, and right goes nowhere.
+    // back before that cell, and forward moves go nowhere.
     const after = self.caret_after;
     self.caret_after = false;
-    if (after and (adjustment == .left or adjustment == .right)) {
-        self.caret_after = adjustment == .right;
+    const forward = switch (adjustment) {
+        .right, .word_right, .end, .end_of_line, .down, .page_down => true,
+        else => false,
+    };
+    if (after and (adjustment == .left or forward)) {
+        self.caret_after = forward;
         self.dirty.caret = true;
         if (self.selection) |*sel| {
             sel.endPtr().* = pin.*;
@@ -3315,6 +3320,21 @@ pub fn moveCaretSelect(
             }
         }
     }
+
+    // A word that ends in the last cell of the screen has no cell after
+    // it either, so the caret stops on that cell instead.
+    if (adjustment == .word_right and !self.caret_after) if (boundary) |b| {
+        const cell = caret.rowAndCell().cell;
+        const width: usize = if (cell.wide == .wide) 2 else 1;
+        if (cell.hasText() and
+            std.mem.indexOfScalar(u21, b, cell.codepoint()) == null and
+            caret.rightWrap(width) == null)
+        {
+            // On the last cell, as shift+end leaves it.
+            if (width == 2) caret.* = caret.rightWrap(1).?;
+            self.caret_after = true;
+        }
+    };
 
     // Right stays on the last cell of the screen, which it has to cross.
     if (adjustment == .right and !from_after and caret.eql(from) and
@@ -13638,6 +13658,81 @@ test "Screen: selecting to the end of a full last row keeps its last character" 
     try testing.expect(s.caret_after);
     s.moveCaret(.up, null);
     try testing.expect(!s.caret_after);
+}
+
+test "Screen: selecting a word that ends in the last cell keeps its last character" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var s = try init(testing.io, alloc, .{ .cols = 4, .rows = 3, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+    try s.testWriteString("one\nxy\u{65E5}\nabcd");
+    try s.enterCaretMode();
+    defer s.exitCaretMode();
+    const boundary: []const u21 = &.{' '};
+
+    const Step = struct { Selection.Adjustment, ?[]const u8 };
+    const cases = [_]struct { y: u16, steps: []const Step }{
+        .{
+            .y = 2,
+            .steps = &.{
+                .{ .word_right, "abcd" },
+                // Nowhere further to go.
+                .{ .word_right, "abcd" },
+                .{ .left, "abc" },
+                .{ .word_right, "abcd" },
+            },
+        },
+        // Shift+end, then a word move that has nowhere to go.
+        .{ .y = 2, .steps = &.{
+            .{ .end_of_line, "abcd" },
+            .{ .word_right, "abcd" },
+            .{ .end, "abcd" },
+            .{ .down, "abcd" },
+        } },
+        // Backwards to the start, then forwards past it again.
+        .{ .y = 2, .steps = &.{
+            .{ .word_right, "abcd" },
+            .{ .word_left, null },
+            .{ .word_right, "abcd" },
+        } },
+        // A row that is not the last one has a cell after its word.
+        .{ .y = 1, .steps = &.{.{ .word_right, "xy\u{65E5}" }} },
+    };
+    for (cases) |case| {
+        s.clearSelection();
+        s.caret_pin.?.* = s.pages.pin(.{ .screen = .{ .x = 0, .y = case.y } }).?;
+        s.moveCaret(.beginning_of_line, null);
+        for (case.steps) |step| {
+            try s.select(s.moveCaretSelect(step[0], boundary));
+            const expected = step[1] orelse {
+                try testing.expect(s.selection == null);
+                continue;
+            };
+            const actual = try s.selectionString(alloc, .{ .sel = s.selection.? });
+            defer alloc.free(actual);
+            try testing.expectEqualStrings(expected, actual);
+        }
+    }
+}
+
+test "Screen: selecting a wide word that ends in the last cell keeps it whole" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var s = try init(testing.io, alloc, .{ .cols = 4, .rows = 2, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+    try s.testWriteString("one\nxy\u{65E5}");
+    try s.enterCaretMode();
+    defer s.exitCaretMode();
+    const boundary: []const u21 = &.{' '};
+
+    s.moveCaret(.beginning_of_line, null);
+    try s.select(s.moveCaretSelect(.word_right, boundary));
+    const actual = try s.selectionString(alloc, .{ .sel = s.selection.? });
+    defer alloc.free(actual);
+    try testing.expectEqualStrings("xy\u{65E5}", actual);
+    // On the last cell, as shift+end leaves it.
+    try testing.expectEqual(3, s.caret_pin.?.x);
+    try testing.expect(s.caret_after);
 }
 
 test "Screen: selecting to the end crosses all of a wide character" {
