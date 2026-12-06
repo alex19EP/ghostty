@@ -157,7 +157,10 @@ fn caretOffset(snap: *const Snapshot, screen: *const terminal.Screen) offsets.Co
     var col: usize = 0;
     while (byte < text.len and text[byte] != '\n') : (cp += 1) {
         const w = widths[cp];
-        if (w > 0 and cursor.x < col + w) return cp;
+        if (w > 0 and cursor.x < col + w) {
+            // Past the last cell of the screen, after its character.
+            return if (screen.caret_mode and screen.caret_after) cp + 1 else cp;
+        }
         col += w;
         byte += std.unicode.utf8ByteSequenceLength(text[byte]) catch 1;
     }
@@ -718,6 +721,30 @@ test "a11y text: caret mode reports the caret, not the terminal cursor" {
     const caret_pt = screen.pages.pointFromPin(.viewport, screen.caret_pin.?.*).?;
     try testing.expectEqual(0, caret_pt.viewport.y);
     try testing.expectEqual(caret_pt.viewport.x, buffer.caret);
+}
+
+test "a11y text: a caret past the last cell is after its character" {
+    const alloc = testing.allocator;
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 4, .rows = 2 });
+    defer t.deinit(alloc);
+
+    try t.printString("one");
+    t.carriageReturn();
+    try t.linefeed();
+    try t.printString("ab日");
+
+    const screen = t.screens.active;
+    try screen.enterCaretMode();
+    screen.moveCaret(.beginning_of_line, null);
+    try screen.select(screen.moveCaretSelect(.end_of_line, null));
+    try testing.expect(screen.caret_after);
+
+    var buffer: Snapshot = .{};
+    defer buffer.deinit(alloc);
+    try build(alloc, &buffer, screen);
+
+    try testing.expectEqualStrings("one\nab日", buffer.text.items);
+    try testing.expectEqual(buffer.widths.items.len, buffer.caret);
 }
 
 /// Collects committed ranges so tests can assert on them, following the
