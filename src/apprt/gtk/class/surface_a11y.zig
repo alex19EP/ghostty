@@ -129,6 +129,7 @@ pub const StyleRun = struct {
 const SelRaw = struct {
     tl: terminal.point.Coordinate,
     br: terminal.point.Coordinate,
+    line_breaks: a11y.text.LineBreaks = .{},
 };
 
 pub fn deinit(self: *A11y, alloc: Allocator) void {
@@ -588,19 +589,18 @@ fn selectionRaw(screen: *terminal.Screen) ?SelRaw {
     const sel = screen.selection orelse return null;
     const tl = screen.pages.pointFromPin(.viewport, sel.topLeft(screen)) orelse return null;
     const br = screen.pages.pointFromPin(.viewport, sel.bottomRight(screen)) orelse return null;
-    return .{ .tl = tl.viewport, .br = br.viewport };
+    return .{
+        .tl = tl.viewport,
+        .br = br.viewport,
+        .line_breaks = a11y.text.selectionLineBreaks(screen),
+    };
 }
 
 /// Map a selection in viewport cells to the cached text.
 fn selectionRange(self: *const A11y, selection: ?SelRaw) ?Range {
     const raw = selection orelse return null;
-    const text = self.cache.text.items;
-    const widths = self.cellWidths();
-    const start = a11y.offsets.rowColToCp(text, widths, raw.tl.y, raw.tl.x) orelse return null;
-    // After the whole last cell, combining marks included.
-    const end = a11y.offsets.rowColToCpEnd(text, widths, raw.br.y, raw.br.x) orelse return null;
-    if (end <= start) return null;
-    return .{ .start = @intCast(start), .end = @intCast(end) };
+    const range = a11y.text.selectionOffsets(&self.cache, raw.tl, raw.br, raw.line_breaks) orelse return null;
+    return .{ .start = @intCast(range.start), .end = @intCast(range.end) };
 }
 
 /// GTK reads the removed text synchronously, so expose the old snapshot

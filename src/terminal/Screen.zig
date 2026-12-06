@@ -89,10 +89,15 @@ caret_selection_sticky: bool = false,
 ///
 /// The caret normally sits before the cell `caret_pin` points at. Shift+end
 /// and ctrl+shift+right have to put it past the last character so that the
-/// character is selected, and on the last cell of the screen there is no
-/// cell to move onto. Only `moveCaretSelect` sets this. A forward move keeps
-/// it, since there is nowhere further to go, and any other move clears it.
+/// character is selected, and on the last cell of a row there is no cell
+/// to move onto before the line break. Only `moveCaretSelect` sets this.
+/// On the last row a forward move keeps it, since there is nowhere further
+/// to go, and any other move clears it.
 caret_after: bool = false,
+
+/// Like `caret_after`, for where a shift selection with the caret began.
+/// Only meaningful while that selection is the screen's.
+caret_anchor_after: bool = false,
 
 /// Set by a word move that skipped a line's indentation, until the next
 /// caret movement.
@@ -3061,6 +3066,7 @@ pub fn enterCaretMode(self: *Screen) Allocator.Error!void {
     self.caret_mode = true;
     self.caret_selection_sticky = false;
     self.caret_after = false;
+    self.caret_anchor_after = false;
     self.caret_skipped_indent = false;
     self.dirty.caret = true;
 }
@@ -3076,6 +3082,7 @@ pub fn exitCaretMode(self: *Screen) void {
     self.caret_mode = false;
     self.caret_selection_sticky = false;
     self.caret_after = false;
+    self.caret_anchor_after = false;
     self.caret_skipped_indent = false;
     self.dirty.caret = true;
     self.clearSelection();
@@ -3129,15 +3136,18 @@ pub fn moveCaret(
     const pin = self.caret_pin orelse return;
     self.caret_skipped_indent = false;
 
-    // From after the last cell of the screen, left only puts the caret
-    // back before that cell, and forward moves go nowhere.
+    // From after the last cell of a row, left only puts the caret back
+    // before that cell. On the last row, forward moves go nowhere. On the
+    // others, right and word moves cross the line break first, and other
+    // moves start from the cell.
     const after = self.caret_after;
     self.caret_after = false;
     const forward = switch (adjustment) {
         .right, .word_right, .end, .end_of_line, .down, .page_down => true,
         else => false,
     };
-    if (after and (adjustment == .left or forward)) {
+    const last_row = pin.down(1) == null;
+    if (after and (adjustment == .left or (forward and last_row))) {
         self.caret_after = forward;
         // Before all of a wide character, not on its second cell.
         if (adjustment == .left) clampCaretToText(pin);
@@ -3149,7 +3159,10 @@ pub fn moveCaret(
         return;
     }
 
-    switch (adjustment) {
+    const crossed = after and (adjustment == .right or adjustment == .word_right);
+    if (crossed) pin.* = pin.rightWrap(1) orelse pin.*;
+
+    if (!(crossed and adjustment == .right)) switch (adjustment) {
         .up => if (pin.up(1)) |new_pin| {
             pin.* = new_pin;
             clampCaretToText(pin);
@@ -3257,7 +3270,7 @@ pub fn moveCaret(
                 };
             }
         },
-    }
+    };
 
     self.dirty.caret = true;
 
@@ -3285,20 +3298,17 @@ pub fn moveCaretSelect(
         return self.selection;
     }
 
-    // Where the selection began, before `anchor`'s cell or, at the end of
-    // the screen, after it. A selection made backwards ends on the caret
-    // and starts on the cell before its anchor. One made forwards ends on
-    // the cell before the caret, or on the caret's when it is past it.
+    // Where the selection began, before `anchor`'s cell or after it. See
+    // `caretSelection` for the cells that this and the caret select.
     var anchor: Pin = caret.*;
     var anchor_after = self.caret_after;
     if (self.selection) |sel| {
+        anchor_after = self.caret_anchor_after;
         anchor = sel.start();
-        anchor_after = false;
-        if (!self.caret_after and sel.end().eql(caret.*)) {
-            if (sel.start().rightWrap(1)) |next|
-                anchor = next
-            else
-                anchor_after = true;
+        if (caretSelectionBackward(sel, caret.*, self.caret_after)) {
+            if (!anchor_after) anchor = anchor.rightWrap(1) orelse anchor;
+        } else if (anchor_after) {
+            anchor = anchor.leftWrap(1) orelse anchor;
         }
     }
 
@@ -3316,34 +3326,45 @@ pub fn moveCaretSelect(
     if ((adjustment == .end or adjustment == .end_of_line) and
         !self.caret_after and caret.rowAndCell().cell.hasText())
     {
-        var next = caret.*;
+        var last = caret.*;
         while (true) {
-            next = next.rightWrap(1) orelse {
-                // The last cell of the screen has no cell after it.
-                caret.* = next;
+            const next = last.rightWrap(1);
+            // The last cell of a row has no cell after it on the row.
+            if (next == null or next.?.x == 0) {
+                caret.* = last;
                 self.caret_after = true;
                 break;
-            };
+            }
             // The caret goes past all of a wide character.
-            if (next.rowAndCell().cell.wide != .spacer_tail) {
-                caret.* = next;
+            if (next.?.rowAndCell().cell.wide != .spacer_tail) {
+                caret.* = next.?;
                 break;
             }
+            last = next.?;
         }
     }
 
-    // A word that ends in the last cell of the screen has no cell after
-    // it either, so the caret stops on that cell instead.
+    // A word that ends in the last cell of a row has no cell after it
+    // either. The caret went on to the next row, or stayed on the last
+    // cell of the screen. It stops on that cell instead, as shift+end
+    // leaves it.
     if (adjustment == .word_right and !self.caret_after) if (boundary) |b| {
-        const cell = caret.rowAndCell().cell;
-        const width: usize = if (cell.wide == .wide) 2 else 1;
-        if (cell.hasText() and
-            std.mem.indexOfScalar(u21, b, cell.codepoint()) == null and
-            caret.rightWrap(width) == null)
-        {
-            // On the last cell, as shift+end leaves it.
-            if (width == 2) caret.* = caret.rightWrap(1).?;
-            self.caret_after = true;
+        const end: ?Pin = end: {
+            if (caret.x == 0 and !caret.eql(from)) break :end caret.leftWrap(1);
+            const width: usize = if (caret.rowAndCell().cell.wide == .wide) 2 else 1;
+            if (caret.rightWrap(width) != null) break :end null;
+            break :end if (width == 2) caret.rightWrap(1) else caret.*;
+        };
+        if (end) |last| {
+            var head = last;
+            if (head.rowAndCell().cell.wide == .spacer_tail) head.x -= 1;
+            const cell = head.rowAndCell().cell;
+            if (cell.hasText() and
+                std.mem.indexOfScalar(u21, b, cell.codepoint()) == null)
+            {
+                caret.* = last;
+                self.caret_after = true;
+            }
         }
     };
 
@@ -3354,18 +3375,41 @@ pub fn moveCaretSelect(
         self.caret_after = true;
     }
 
-    if (self.caret_after or anchor_after) {
-        // Both past the last cell: nothing is selected.
-        if (self.caret_after and anchor_after) return null;
-        // Forwards through the caret's cell, or backwards through the
-        // anchor's.
-        return .init(anchor, caret.*, false);
-    }
-    if (caret.eql(anchor)) return null;
-    return if (anchor.before(caret.*))
-        .init(anchor, caret.leftWrap(1).?, false)
+    // Past a wide character, the caret is on its second cell.
+    if (self.caret_after) caret.* = afterCell(caret.*);
+    self.caret_anchor_after = anchor_after;
+    return caretSelection(anchor, anchor_after, caret.*, self.caret_after);
+}
+
+/// The cells between a selection's anchor and the caret, each before its
+/// cell or after it. The selection starts on the anchor's side and ends on
+/// the caret's. No cell holds the line break after a row: see
+/// `a11y.text.selectionLineBreaks` for those.
+fn caretSelection(anchor: Pin, anchor_after: bool, caret: Pin, caret_after: bool) ?Selection {
+    const backward = caret.before(anchor) or
+        (caret.eql(anchor) and anchor_after and !caret_after);
+    const lo, const lo_after, const hi, const hi_after = if (backward)
+        .{ caret, caret_after, anchor, anchor_after }
     else
-        .init(anchor.leftWrap(1).?, caret.*, false);
+        .{ anchor, anchor_after, caret, caret_after };
+    const first = if (lo_after) afterCell(lo).rightWrap(1) orelse return null else lo;
+    const last = if (hi_after) afterCell(hi) else hi.leftWrap(1) orelse return null;
+    if (last.before(first)) return null;
+    return if (backward) .init(last, first, false) else .init(first, last, false);
+}
+
+/// Past a wide character means past its second cell.
+fn afterCell(pin: Pin) Pin {
+    if (pin.rowAndCell().cell.wide != .wide) return pin;
+    return pin.rightWrap(1) orelse pin;
+}
+
+/// Whether a selection from `caretSelection` has its anchor after the
+/// caret. It ends on the caret's cell when the caret is before it, and on
+/// the cell before the caret otherwise, so backwards it ends on the cell
+/// after the caret when the caret is after its cell.
+pub fn caretSelectionBackward(sel: Selection, caret: Pin, caret_after: bool) bool {
+    return sel.end().eql(caret) != caret_after;
 }
 
 pub const SelectionString = struct {
@@ -13828,7 +13872,7 @@ test "Screen: selecting to the end crosses all of a wide character" {
     var s = try init(testing.io, alloc, .{ .cols = 6, .rows = 3, .max_scrollback_bytes = 0 });
     defer s.deinit();
     // The second row has no room after its wide character, the third is
-    // the last row of the screen.
+    // the last row of the screen. Both stop past their last cell.
     try s.testWriteString("A日\nabcd日\nxyzw日");
     try s.enterCaretMode();
     defer s.exitCaretMode();
@@ -13836,7 +13880,7 @@ test "Screen: selecting to the end crosses all of a wide character" {
 
     const cases = [_]struct { y: u16, expected: []const u8, x: u16, after: bool }{
         .{ .y = 0, .expected = "A日", .x = 3, .after = false },
-        .{ .y = 1, .expected = "abcd日", .x = 0, .after = false },
+        .{ .y = 1, .expected = "abcd日", .x = 5, .after = true },
         .{ .y = 2, .expected = "xyzw日", .x = 5, .after = true },
     };
     for (cases) |case| {
