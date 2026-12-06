@@ -597,7 +597,8 @@ fn selectionRange(self: *const A11y, selection: ?SelRaw) ?Range {
     const text = self.cache.text.items;
     const widths = self.cellWidths();
     const start = a11y.offsets.rowColToCp(text, widths, raw.tl.y, raw.tl.x) orelse return null;
-    const end = (a11y.offsets.rowColToCp(text, widths, raw.br.y, raw.br.x) orelse return null) + 1;
+    // After the whole last cell, combining marks included.
+    const end = a11y.offsets.rowColToCpEnd(text, widths, raw.br.y, raw.br.x) orelse return null;
     if (end <= start) return null;
     return .{ .start = @intCast(start), .end = @intCast(end) };
 }

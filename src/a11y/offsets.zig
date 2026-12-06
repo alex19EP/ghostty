@@ -238,6 +238,35 @@ pub fn rowColToCp(
     return cpAtColumn(text, widths, start, col);
 }
 
+/// The offset just after the cell in column `col` of `row`: after its
+/// character and any combining marks on it. A column past the end of the
+/// row gives the offset after the row's end. Null when the snapshot has
+/// fewer rows.
+pub fn rowColToCpEnd(
+    text: []const u8,
+    widths: CellWidths,
+    row: GridCoordinate,
+    col: GridCoordinate,
+) ?CodepointOffset {
+    const start = rowStart(text, row) orelse return null;
+    var byte = start.byte;
+    var cp = start.cp;
+    var column: u32 = 0;
+    var found = false;
+    while (byte < text.len and text[byte] != '\n') {
+        const w = widths.at(cp);
+        if (w > 0) {
+            // The next cell's character: the marks on ours are behind us.
+            if (found) return cp;
+            found = col < column + w;
+        }
+        column += w;
+        byte += utf8.cpLen(text[byte]);
+        cp += 1;
+    }
+    return if (found) cp else cp + 1;
+}
+
 /// Like `rowColToCp`, but a row past the end gives the last row. Used for
 /// points, which should always land somewhere.
 pub fn offsetAtGrid(
@@ -668,6 +697,29 @@ test "grid: zero-width codepoints share their base character's cell" {
     try testing.expectEqual(1, cpToGrid(text, widths, 2).col);
     // The mark itself reports its base character's column.
     try testing.expectEqual(0, cpToGrid(text, widths, 1).col);
+}
+
+test "grid: rowColToCpEnd goes past a cell's combining marks" {
+    // "caf" then "e" + a combining acute in one cell, on the second row.
+    const text = "ab\ncafe\u{0301}";
+    const widths: CellWidths = .{ .per_cp = &.{ 1, 1, 0, 1, 1, 1, 1, 0 } };
+
+    try testing.expectEqual(4, rowColToCpEnd(text, widths, 1, 0));
+    // The last cell ends after the accent, at the end of the text.
+    try testing.expectEqual(8, rowColToCpEnd(text, widths, 1, 3));
+    // A row's last cell ends before its newline, and past it the newline
+    // is included, as `rowColToCp` + 1 has it.
+    try testing.expectEqual(2, rowColToCpEnd(text, widths, 0, 1));
+    try testing.expectEqual(3, rowColToCpEnd(text, widths, 0, 5));
+    try testing.expectEqual(null, rowColToCpEnd(text, widths, 2, 0));
+}
+
+test "grid: rowColToCpEnd goes past both columns of a wide character" {
+    const text = "A\u{65E5}b";
+    const widths: CellWidths = .{ .per_cp = &.{ 1, 2, 1 } };
+    try testing.expectEqual(2, rowColToCpEnd(text, widths, 0, 1));
+    try testing.expectEqual(2, rowColToCpEnd(text, widths, 0, 2));
+    try testing.expectEqual(3, rowColToCpEnd(text, widths, 0, 3));
 }
 
 test "grid: missing widths degrade to one column per codepoint" {
