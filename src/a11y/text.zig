@@ -8,6 +8,7 @@ const terminal = @import("../terminal/main.zig");
 const terminal_hyperlink = @import("../terminal/hyperlink.zig");
 const formatter = terminal.formatter;
 const unicode = @import("../unicode/main.zig");
+const utf8 = unicode.utf8;
 const offsets = @import("offsets.zig");
 
 const log = std.log.scoped(.a11y_text);
@@ -157,11 +158,72 @@ fn caretOffset(snap: *const Snapshot, screen: *const terminal.Screen) offsets.Co
     var col: usize = 0;
     while (byte < text.len and text[byte] != '\n') : (cp += 1) {
         const w = widths[cp];
-        if (w > 0 and cursor.x < col + w) return cp;
+        if (w > 0 and cursor.x < col + w) {
+            if (!(screen.caret_mode and screen.caret_after)) return cp;
+            // Past the last cell of the screen, after its character and
+            // any combining marks on it.
+            return offsets.rowColToCpEnd(text, snap.cellWidths(), cursor.y, cursor.x) orelse cp_count;
+        }
         col += w;
         byte += std.unicode.utf8ByteSequenceLength(text[byte]) catch 1;
     }
     return cp;
+}
+
+/// The line breaks at either end of a shift selection made with the caret,
+/// which no cell holds. A row's line break is selected when the selection
+/// runs past it: when the end that is past the row's last cell is before
+/// the next row rather than after that cell.
+pub const LineBreaks = struct { before: bool = false, after: bool = false };
+
+pub fn selectionLineBreaks(screen: *terminal.Screen) LineBreaks {
+    if (!screen.caret_mode or screen.caret_selection_sticky) return .{};
+    const sel = screen.selection orelse return .{};
+    const caret = (screen.caret_pin orelse return .{}).*;
+    const backward = terminal.Screen.caretSelectionBackward(sel, caret, screen.caret_after);
+    const lo_after = if (backward) screen.caret_after else screen.caret_anchor_after;
+    const hi_after = if (backward) screen.caret_anchor_after else screen.caret_after;
+
+    const first = sel.topLeft(screen);
+    const last = sel.bottomRight(screen);
+    const last_cell = last.rowAndCell().cell;
+    const next = last.rightWrap(1);
+    return .{
+        .before = lo_after and first.x == 0 and first.leftWrap(1) != null,
+        .after = !hi_after and next != null and next.?.x == 0 and
+            (last_cell.hasText() or last_cell.wide == .spacer_tail),
+    };
+}
+
+/// A selection's codepoint range in a snapshot.
+pub const SelectionRange = struct {
+    start: offsets.CodepointOffset,
+    end: offsets.CodepointOffset,
+};
+
+/// Map a selection, from its corner cells in viewport coordinates, to the
+/// snapshot's text. Null when it is empty or off the snapshot.
+pub fn selectionOffsets(
+    snap: *const Snapshot,
+    tl: terminal.point.Coordinate,
+    br: terminal.point.Coordinate,
+    line_breaks: LineBreaks,
+) ?SelectionRange {
+    const text = snap.text.items;
+    const widths = snap.cellWidths();
+    var start = offsets.rowColToCp(text, widths, tl.y, tl.x) orelse return null;
+    // After the whole last cell, combining marks included.
+    var end = offsets.rowColToCpEnd(text, widths, br.y, br.x) orelse return null;
+    // The line breaks that no cell holds.
+    if (line_breaks.after) {
+        const byte = utf8.cpToByte(text, end);
+        if (byte < text.len and text[byte] == '\n') end += 1;
+    }
+    if (line_breaks.before and start > 0) {
+        if (text[utf8.cpToByte(text, start - 1)] == '\n') start -= 1;
+    }
+    if (end <= start) return null;
+    return .{ .start = start, .end = end };
 }
 
 /// Collect style and OSC 8 ranges from the cells used to build this
@@ -718,6 +780,157 @@ test "a11y text: caret mode reports the caret, not the terminal cursor" {
     const caret_pt = screen.pages.pointFromPin(.viewport, screen.caret_pin.?.*).?;
     try testing.expectEqual(0, caret_pt.viewport.y);
     try testing.expectEqual(caret_pt.viewport.x, buffer.caret);
+}
+
+test "a11y text: a caret past the last cell is after its character" {
+    const alloc = testing.allocator;
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 4, .rows = 2 });
+    defer t.deinit(alloc);
+
+    try t.printString("one");
+    t.carriageReturn();
+    try t.linefeed();
+    try t.printString("ab日");
+
+    const screen = t.screens.active;
+    try screen.enterCaretMode();
+    screen.moveCaret(.beginning_of_line, null);
+    try screen.select(screen.moveCaretSelect(.end_of_line, null));
+    try testing.expect(screen.caret_after);
+
+    var buffer: Snapshot = .{};
+    defer buffer.deinit(alloc);
+    try build(alloc, &buffer, screen);
+
+    try testing.expectEqualStrings("one\nab日", buffer.text.items);
+    try testing.expectEqual(buffer.widths.items.len, buffer.caret);
+}
+
+test "a11y text: a caret past the last cell is after all of its grapheme" {
+    const alloc = testing.allocator;
+    var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 4, .rows = 2 });
+    defer t.deinit(alloc);
+
+    try t.printString("one");
+    t.carriageReturn();
+    try t.linefeed();
+    // The accent joins the "e" in the last cell of the screen.
+    try t.printString("cafe\u{0301}");
+
+    const screen = t.screens.active;
+    try screen.enterCaretMode();
+    screen.moveCaret(.beginning_of_line, null);
+    try screen.select(screen.moveCaretSelect(.end_of_line, null));
+    try testing.expect(screen.caret_after);
+
+    var buffer: Snapshot = .{};
+    defer buffer.deinit(alloc);
+    try build(alloc, &buffer, screen);
+
+    try testing.expectEqualStrings("one\ncafe\u{0301}", buffer.text.items);
+    try testing.expectEqual(buffer.widths.items.len, buffer.caret);
+}
+
+/// The text a client reads as selected, as the GTK surface reports it.
+fn testSelected(snap: *const Snapshot, screen: *terminal.Screen) ?[]const u8 {
+    const sel = screen.selection orelse return null;
+    const tl = screen.pages.pointFromPin(.viewport, sel.topLeft(screen)).?.viewport;
+    const br = screen.pages.pointFromPin(.viewport, sel.bottomRight(screen)).?.viewport;
+    const range = selectionOffsets(snap, tl, br, selectionLineBreaks(screen)) orelse return null;
+    const text = snap.text.items;
+    return text[utf8.cpToByte(text, range.start)..utf8.cpToByte(text, range.end)];
+}
+
+test "a11y text: shift selections across the end of a full row" {
+    const alloc = testing.allocator;
+    const Adj = terminal.Selection.Adjustment;
+    const Step = struct { Adj, ?[]const u8, usize };
+    // "abcdef" fills its row: no cell holds its line break, offset 6.
+    const cases = [_]struct { x: u16, y: u16, steps: []const Step }{
+        // End stops before the line break, right then crosses it.
+        .{
+            .x = 0,
+            .y = 0,
+            .steps = &.{
+                .{ .end_of_line, "abcdef", 6 },
+                .{ .right, "abcdef\n", 7 },
+                // Left back over a row boundary lands before its last
+                // character, as without a selection.
+                .{ .left, "abcde", 5 },
+            },
+        },
+        .{ .x = 0, .y = 0, .steps = &.{.{ .down, "abcdef\n", 7 }} },
+        // A word that ends the row stops before it too.
+        .{ .x = 0, .y = 0, .steps = &.{
+            .{ .word_right, "abcdef", 6 },
+            .{ .word_right, "abcdef\nghi", 10 },
+        } },
+        // Backwards from the next row, the line break comes first.
+        .{ .x = 0, .y = 1, .steps = &.{.{ .left, "f\n", 5 }} },
+        // Up then end: from past the row back to where it began.
+        .{ .x = 3, .y = 1, .steps = &.{
+            .{ .up, "def\nghi", 3 },
+            .{ .end_of_line, "\nghi", 6 },
+        } },
+    };
+    for (cases) |case| {
+        var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 6, .rows = 3 });
+        defer t.deinit(alloc);
+        try t.printString("abcdef\nghi kl\nmn");
+        const screen = t.screens.active;
+        try screen.enterCaretMode();
+        screen.caret_pin.?.* = screen.pages.pin(.{ .viewport = .{ .x = case.x, .y = case.y } }).?;
+
+        var buffer: Snapshot = .{};
+        defer buffer.deinit(alloc);
+        for (case.steps) |step| {
+            try screen.select(screen.moveCaretSelect(step[0], &.{' '}));
+            try build(alloc, &buffer, screen);
+            try testing.expectEqual(step[2], buffer.caret);
+            const expected = step[1] orelse {
+                try testing.expectEqual(null, testSelected(&buffer, screen));
+                continue;
+            };
+            try testing.expectEqualStrings(expected, testSelected(&buffer, screen) orelse "(none)");
+        }
+    }
+}
+
+test "a11y text: a shift selection that begins past the end of a full row" {
+    const alloc = testing.allocator;
+    const Adj = terminal.Selection.Adjustment;
+    const cases = [_]struct { text: []const u8, y: u16, steps: []const struct { Adj, []const u8 } }{
+        // From before the line break, which the selection takes.
+        .{ .text = "abcdef\nghi kl", .y = 0, .steps = &.{
+            .{ .down, "\nghi k" },
+            .{ .left, "\nghi " },
+        } },
+        // From past the last cell of the screen.
+        .{ .text = "x\nabcdef", .y = 1, .steps = &.{
+            .{ .left, "f" },
+            .{ .left, "ef" },
+        } },
+    };
+    for (cases) |case| {
+        var t = try terminal.Terminal.init(testing.io, alloc, .{ .cols = 6, .rows = 2 });
+        defer t.deinit(alloc);
+        try t.printString(case.text);
+        const screen = t.screens.active;
+        try screen.enterCaretMode();
+        screen.caret_pin.?.* = screen.pages.pin(.{ .viewport = .{ .x = 0, .y = case.y } }).?;
+        // Shift+end, then let go of the selection but not of the caret.
+        try screen.select(screen.moveCaretSelect(.end_of_line, null));
+        screen.clearSelection();
+        try testing.expect(screen.caret_after);
+
+        var buffer: Snapshot = .{};
+        defer buffer.deinit(alloc);
+        for (case.steps) |step| {
+            try screen.select(screen.moveCaretSelect(step[0], null));
+            try build(alloc, &buffer, screen);
+            try testing.expectEqualStrings(step[1], testSelected(&buffer, screen) orelse "(none)");
+        }
+    }
 }
 
 /// Collects committed ranges so tests can assert on them, following the
