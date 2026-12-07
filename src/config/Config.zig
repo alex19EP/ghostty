@@ -6927,11 +6927,13 @@ pub const Keybinds = struct {
             // navigation and announces the word landed on, where the vim
             // letters below are classified as typing and stay silent.
             //
-            // `b` and `e` are vim's, and mean what they do there: back to
-            // the start of a word, forward to the end of one. `w` is left
-            // unbound on purpose — it means "start of the *next* word",
-            // a third motion neither adjustment performs, and binding it to
-            // `e`'s behaviour would be a quiet lie to anyone who knows vim.
+            // `b` and `e` are the closest vim letters: back to the start of
+            // a word, forward to the end of one. `e` moves like ctrl + right,
+            // so it stops just past the word, and at the first word's start
+            // when coming from the indentation. `w` is left unbound on
+            // purpose — it means "start of the *next* word", a third motion
+            // neither adjustment performs, and binding it to `e`'s behaviour
+            // would be a quiet lie to anyone who knows vim.
             try t.put(alloc, .{ .key = .{ .physical = .arrow_left }, .mods = .{ .ctrl = true } }, .{ .move_caret = .word_left });
             try t.put(alloc, .{ .key = .{ .physical = .arrow_right }, .mods = .{ .ctrl = true } }, .{ .move_caret = .word_right });
             try t.put(alloc, .{ .key = .{ .unicode = 'b' } }, .{ .move_caret = .word_left });

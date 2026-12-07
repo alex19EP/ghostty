@@ -129,6 +129,7 @@ pub const StyleRun = struct {
 const SelRaw = struct {
     tl: terminal.point.Coordinate,
     br: terminal.point.Coordinate,
+    line_breaks: a11y.text.LineBreaks = .{},
 };
 
 pub fn deinit(self: *A11y, alloc: Allocator) void {
@@ -335,7 +336,7 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
     var sink: Sink = .{ .a11y = self, .alloc = alloc };
     defer sink.deinit();
 
-    const selection, const caret_mode = snapshot: {
+    const selection, const caret_mode, const skipped_indent = snapshot: {
         core_surface.renderer_state.mutex.lockUncancelable(global.io());
         defer core_surface.renderer_state.mutex.unlock(global.io());
         const screen = core_surface.renderer_state.terminal.screens.active;
@@ -348,6 +349,12 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
         self.cache_stale = false;
 
         const selection = selectionRaw(screen);
+
+        // Consumed here so that it is announced once, for the word move
+        // that set it.
+        const skipped_indent = screen.caret_skipped_indent;
+        screen.caret_skipped_indent = false;
+
         if (self.cached and self.cache.eql(&self.scratch) and
             std.meta.eql(self.selection, selection) and self.caret_mode == screen.caret_mode)
         {
@@ -356,7 +363,7 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
 
         self.style_runs.clearRetainingCapacity();
         a11y.text.collectRanges(&self.scratch, &sink, track_links);
-        break :snapshot .{ selection, screen.caret_mode };
+        break :snapshot .{ selection, screen.caret_mode, skipped_indent };
     };
 
     self.emitting = true;
@@ -390,6 +397,18 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
         self.emitTextDiff(surface, self.scratch.text.items, self.cache.text.items);
         if (self.cache.caret != self.scratch.caret) {
             gtk.AccessibleText.updateCaretPosition(accessible);
+
+            // Orca speaks the text a word move crosses, so indentation is
+            // silent. Announce the character the caret landed on instead.
+            // Other moves that cross only spaces, such as end, need nothing
+            // more than their caret event.
+            const text = self.cache.text.items;
+            if (caret_mode and skipped_indent and selection == null) {
+                var char: [4:0]u8 = @splat(0);
+                const bytes = a11y.offsets.contentsAt(text, self.cache.caret, .character).bytes;
+                @memcpy(char[0..bytes.len], bytes);
+                surface.as(gtk.Accessible).announce(&char, .medium);
+            }
         }
         if (!std.meta.eql(old_selection, self.selectionRange(selection))) {
             gtk.AccessibleText.updateSelectionBound(accessible);
@@ -570,18 +589,18 @@ fn selectionRaw(screen: *terminal.Screen) ?SelRaw {
     const sel = screen.selection orelse return null;
     const tl = screen.pages.pointFromPin(.viewport, sel.topLeft(screen)) orelse return null;
     const br = screen.pages.pointFromPin(.viewport, sel.bottomRight(screen)) orelse return null;
-    return .{ .tl = tl.viewport, .br = br.viewport };
+    return .{
+        .tl = tl.viewport,
+        .br = br.viewport,
+        .line_breaks = a11y.text.selectionLineBreaks(screen),
+    };
 }
 
 /// Map a selection in viewport cells to the cached text.
 fn selectionRange(self: *const A11y, selection: ?SelRaw) ?Range {
     const raw = selection orelse return null;
-    const text = self.cache.text.items;
-    const widths = self.cellWidths();
-    const start = a11y.offsets.rowColToCp(text, widths, raw.tl.y, raw.tl.x) orelse return null;
-    const end = (a11y.offsets.rowColToCp(text, widths, raw.br.y, raw.br.x) orelse return null) + 1;
-    if (end <= start) return null;
-    return .{ .start = @intCast(start), .end = @intCast(end) };
+    const range = a11y.text.selectionOffsets(&self.cache, raw.tl, raw.br, raw.line_breaks) orelse return null;
+    return .{ .start = @intCast(range.start), .end = @intCast(range.end) };
 }
 
 /// GTK reads the removed text synchronously, so expose the old snapshot
