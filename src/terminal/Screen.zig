@@ -3167,8 +3167,8 @@ pub fn moveCaret(
         .right, .word_right, .end, .end_of_line, .down, .page_down => true,
         else => false,
     };
-    const last_row = pin.down(1) == null;
-    if (after and (adjustment == .left or (forward and last_row))) {
+    const row_below = pin.down(1);
+    if (after and (adjustment == .left or (forward and row_below == null))) {
         self.caret_after = forward;
         // Before all of a wide character, not on its second cell.
         if (adjustment == .left) clampCaretToText(pin);
@@ -3181,7 +3181,12 @@ pub fn moveCaret(
     }
 
     const crossed = after and (adjustment == .right or adjustment == .word_right);
-    if (crossed) pin.* = pin.rightWrap(1) orelse pin.*;
+    if (crossed) {
+        // A short row can scroll up while the caret sits past its text.
+        // Cross the line break even if the row has unused columns.
+        pin.* = row_below.?;
+        pin.x = 0;
+    }
 
     if (!(crossed and adjustment == .right)) switch (adjustment) {
         .up => if (pin.up(1)) |new_pin| {
