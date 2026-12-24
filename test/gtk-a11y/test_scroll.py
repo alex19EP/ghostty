@@ -176,3 +176,22 @@ def test_round_trip_restores_the_viewport(session):
         "the viewport to scroll forward again",
     )
     assert restored == before
+
+
+def test_output_on_a_blank_bottom_row_announces_only_the_output(launch, tmp_path):
+    """A delayed line of command output must not replay the whole screen."""
+    trigger = tmp_path / "output"
+    seed = f"""#!/bin/sh
+seq 200
+printf '%s\\n' '{harness.READY_MARKER}'
+while [ ! -f '{trigger}' ]; do sleep 0.05; done
+printf 'result\\n'
+exec cat
+"""
+    live = launch(seed, instance=f"{harness.INSTANCE_NAME}-delayed-output")
+    with harness.Events("object:text-changed") as events:
+        trigger.touch()
+        events.pump(1.0)
+
+    assert live.text().endswith("result\n\n")
+    assert "".join(r["data"] for r in events.inserts()) == "result\n", events.summary()

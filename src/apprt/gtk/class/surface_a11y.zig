@@ -326,6 +326,20 @@ fn refreshCache(self: *A11y, surface: *Surface) ?[]const u8 {
     return self.cache.text.items;
 }
 
+fn buildSnapshot(
+    self: *A11y,
+    alloc: Allocator,
+    screen: *const terminal.Screen,
+) Allocator.Error!void {
+    try a11y.text.build(alloc, &self.scratch, screen);
+
+    // Like VTE, terminate every row, including the last. Otherwise a
+    // blank bottom row has no character for Orca to review, so it tracks
+    // the row above the prompt. Keep the caret before the terminator.
+    try self.scratch.text.append(alloc, '\n');
+    try self.scratch.widths.append(alloc, 0);
+}
+
 /// Build once under the renderer lock. Collect styles and OSC 8 links
 /// from its pins only when replacing the cache. Regex matching and GTK
 /// object operations run after releasing the lock.
@@ -341,7 +355,7 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
         defer core_surface.renderer_state.mutex.unlock(global.io());
         const screen = core_surface.renderer_state.terminal.screens.active;
 
-        a11y.text.build(alloc, &self.scratch, screen) catch |err| {
+        self.buildSnapshot(alloc, screen) catch |err| {
             log.warn("ax text build failed: {}", .{err});
             self.cache_stale = true;
             return false;
@@ -394,7 +408,12 @@ fn updateSnapshot(self: *A11y, surface: *Surface, notify: bool) bool {
 
     if (notify) {
         const accessible = surface.as(gtk.AccessibleText);
-        self.emitTextDiff(surface, self.scratch.text.items, self.cache.text.items);
+        // The final newline stays in place. Including it in the shift
+        // comparison would make a blank last row look like a changed
+        // line when output fills it and scrolls the viewport.
+        const old = self.scratch.text.items;
+        const new = self.cache.text.items;
+        self.emitTextDiff(surface, old[0 .. old.len - 1], new[0 .. new.len - 1]);
         if (self.cache.caret != self.scratch.caret) {
             gtk.AccessibleText.updateCaretPosition(accessible);
 

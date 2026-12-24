@@ -40,7 +40,7 @@ exec cat
     press(session, "Right")
     assert offset(session) == start + 3
     trigger.touch()
-    text = session.wait_for_text(lambda text: text.endswith(expected), "new output")
+    text = session.wait_for_text(lambda text: text.endswith(expected + "\n"), "new output")
     start = text.rindex("abc")
     assert offset(session) == start + 3
     for target in (4, 5):

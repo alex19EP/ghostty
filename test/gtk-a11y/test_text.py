@@ -40,13 +40,32 @@ def test_trailing_blank_rows_are_preserved(session):
     so assert the property rather than a number: the seed script writes five
     lines and the rest of the viewport must still be addressable.
     """
-    rows = session.text().split("\n")
+    rows = session.text().splitlines()
     trailing_blanks = len(rows) - len([r for r in rows if r.strip()])
     assert rows[-1] == "", "the last viewport row was trimmed away"
     assert trailing_blanks >= 10, (
         f"only {trailing_blanks} blank rows survived in a {len(rows)}-row "
         f"snapshot; trailing blanks are being dropped"
     )
+
+
+def test_blank_bottom_row_has_a_line_at_the_caret(launch):
+    """After Return, Orca needs a text range for the empty bottom row.
+
+    Without one, flat review starts on the command above it and stays one
+    row above the prompt when the command finishes.
+    """
+    session = launch(
+        harness.SCROLL_SEED_SCRIPT, instance=f"{harness.INSTANCE_NAME}-blank-bottom"
+    )
+    caret = Atspi.Text.get_caret_offset(session.terminal)
+    start = session.offset_of(harness.READY_MARKER)
+    assert caret == start + len(harness.READY_MARKER) + 1
+    line = Atspi.Text.get_string_at_offset(
+        session.terminal, caret, Atspi.TextGranularity.LINE
+    )
+    assert line.content == "\n"
+    assert (line.start_offset, line.end_offset) == (caret, caret + 1)
 
 
 def test_character_count_is_in_codepoints(session):
