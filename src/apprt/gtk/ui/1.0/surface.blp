@@ -296,6 +296,11 @@ template $GhosttySurface: Adw.Bin {
   // object, so focusing the bare render surface gave it nothing to read.
   focusable: true;
   focus-on-click: true;
+  // Orca suppresses command output after Return on single-line controls.
+  accessibility {
+    multi-line: true;
+  }
+
   // `is-focus` rather than enter/leave: those fire when focus enters or
   // leaves this widget *or a descendant*, so moving focus into the search
   // overlay would leave the terminal believing it is still focused.

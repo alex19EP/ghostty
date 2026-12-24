@@ -50,6 +50,13 @@ def test_terminal_role(session):
     assert session.terminal.get_role() == Atspi.Role.TERMINAL
 
 
+def test_terminal_is_multiline(session):
+    """Orca ignores output after Return on a single-line text field."""
+    states = session.terminal.get_state_set()
+    assert not states.contains(Atspi.StateType.SINGLE_LINE)
+    assert states.contains(Atspi.StateType.MULTI_LINE)
+
+
 # Blueprint ids of the widgets in surface.blp that are pixels only. GTK's
 # AT-SPI bridge reports a template child's id as its accessible id.
 DECORATIVE_IDS = {"render_surface", "bell_overlay", "drag_handle", "drop_overlay"}
